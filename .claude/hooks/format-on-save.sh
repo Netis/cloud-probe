@@ -13,6 +13,8 @@ if [ -z "$FILE_PATH" ] || [ ! -f "$FILE_PATH" ]; then
 fi
 
 case "$FILE_PATH" in
+    */cpworker/src/cJSON/* | */cpworker/tests/unit/unity/*)
+        ;; # vendored code, keep upstream formatting
     */cpworker/*.c | */cpworker/*.h)
         clang-format -i "$FILE_PATH"
         ;;
