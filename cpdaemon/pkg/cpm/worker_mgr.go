@@ -2,12 +2,14 @@ package cpm
 
 import (
 	"context"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/pkg/errors"
@@ -61,7 +63,21 @@ type WorkerConfig struct {
 
 	UpdatePolicy string
 	Memory       MemoryConfig
+
+	// ContainerCaptureMode is how a container task captures its traffic; other tasks are not affected.
+	ContainerCaptureMode string
 }
+
+// Container capture modes: how a container task captures its traffic.
+const (
+	// CaptureModeContainerNic enters the container's netns (setns, CAP_SYS_ADMIN) to capture its own interface,
+	// whatever its kind, Pod or not; the container's pid comes from dockerpid, cripid or a script, which need the
+	// runtime socket.
+	CaptureModeContainerNic = "container_nic"
+	// CaptureModeHostVeth captures the host side of the container interface's veth from the host netns; /proc
+	// and rtnetlink find the veth, CAP_NET_RAW and hostPID are enough.
+	CaptureModeHostVeth = "host_veth"
+)
 
 func (c *WorkerConfig) Validate() error {
 	if !slices.Contains([]string{"DEBUG", "INFO", "WARN", "ERROR"}, strings.ToUpper(c.LogLevel)) {
@@ -99,6 +115,11 @@ func (c *WorkerConfig) Validate() error {
 
 	if err := c.CgroupCfg.Validate(); err != nil {
 		return err
+	}
+
+	if !slices.Contains([]string{CaptureModeContainerNic, CaptureModeHostVeth}, c.ContainerCaptureMode) {
+		return errors.Errorf("invalid container_capture_mode: %q, want %s or %s", c.ContainerCaptureMode,
+			CaptureModeContainerNic, CaptureModeHostVeth)
 	}
 	return nil
 }
@@ -263,7 +284,7 @@ func (m *WorkerManager) CreateIfDead(
 	ctx context.Context,
 	res *SyncStrategyResponse,
 	daemonUUID string,
-	activeInstances []string,
+	targets NodeTargets,
 ) (*WorkerCreateResult, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -280,20 +301,20 @@ func (m *WorkerManager) CreateIfDead(
 		m.reset()
 	}
 
-	return m.createUnlocked(ctx, res, daemonUUID, activeInstances)
+	return m.createUnlocked(ctx, res, daemonUUID, targets)
 }
 
 func (m *WorkerManager) createUnlocked(
 	ctx context.Context,
 	res *SyncStrategyResponse,
 	daemonUUID string,
-	activeInstances []string,
+	targets NodeTargets,
 ) (*WorkerCreateResult, error) {
 	if m.worker != nil {
 		return nil, errors.New("worker is already exists")
 	}
 
-	buildResult, err := m.buildTasks(res, daemonUUID, activeInstances)
+	buildResult, err := m.buildTasks(res, daemonUUID, targets)
 	if err != nil {
 		return nil, err
 	}
@@ -357,9 +378,7 @@ func (m *WorkerManager) createUnlocked(
 		return nil, err
 	}
 	m.current = buildResult.Tasks
-	if err := m.worker.UpdateResLimit(resLimit); err != nil {
-		m.lg.Error("update resource limit failed, stopping worker", slogx.Error(err))
-		m.worker.Stop()
+	if err := m.updateResLimit(resLimit); err != nil {
 		return nil, err
 	}
 	return &WorkerCreateResult{
@@ -372,13 +391,13 @@ func (m *WorkerManager) Update(
 	ctx context.Context,
 	res *SyncStrategyResponse,
 	daemonUUID string,
-	activeInstances []string,
+	targets NodeTargets,
 ) (*WorkerCreateResult, error) {
 	switch m.workerCfg.UpdatePolicy {
 	case UpdatePolicyRestart:
-		return m.updateByRestart(ctx, res, daemonUUID, activeInstances)
+		return m.updateByRestart(ctx, res, daemonUUID, targets)
 	case UpdatePolicyReload:
-		return m.updateByReload(ctx, res, daemonUUID, activeInstances)
+		return m.updateByReload(ctx, res, daemonUUID, targets)
 	default:
 		return nil, errors.Errorf("unknown update policy: %s", m.workerCfg.UpdatePolicy)
 	}
@@ -388,7 +407,7 @@ func (m *WorkerManager) updateByRestart(
 	ctx context.Context,
 	res *SyncStrategyResponse,
 	daemonUUID string,
-	activeInstances []string,
+	targets NodeTargets,
 ) (*WorkerCreateResult, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -396,22 +415,22 @@ func (m *WorkerManager) updateByRestart(
 	if err := m.stopWorker(m.worker); err != nil {
 		return nil, err
 	}
-	return m.createUnlocked(ctx, res, daemonUUID, activeInstances)
+	return m.createUnlocked(ctx, res, daemonUUID, targets)
 }
 
 func (m *WorkerManager) updateByReload(
 	ctx context.Context,
 	res *SyncStrategyResponse,
 	daemonUUID string,
-	activeInstances []string,
+	targets NodeTargets,
 ) (*WorkerCreateResult, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	if m.worker == nil {
-		return m.createUnlocked(ctx, res, daemonUUID, activeInstances)
+		return m.createUnlocked(ctx, res, daemonUUID, targets)
 	} else {
-		return m.reloadConfig(ctx, res, daemonUUID, activeInstances)
+		return m.reloadConfig(ctx, res, daemonUUID, targets)
 	}
 }
 
@@ -419,9 +438,9 @@ func (m *WorkerManager) reloadConfig(
 	ctx context.Context,
 	res *SyncStrategyResponse,
 	daemonUUID string,
-	activeInstances []string,
+	targets NodeTargets,
 ) (*WorkerCreateResult, error) {
-	buildResult, err := m.buildTasks(res, daemonUUID, activeInstances)
+	buildResult, err := m.buildTasks(res, daemonUUID, targets)
 	if err != nil {
 		return nil, err
 	}
@@ -477,9 +496,7 @@ func (m *WorkerManager) reloadConfig(
 		Cpu: res.CpuLimit,
 		Mem: res.MemLimit,
 	}
-	if err := m.worker.UpdateResLimit(resLimit); err != nil {
-		m.lg.Error("update resource limit failed, stopping worker", slogx.Error(err))
-		m.worker.Stop()
+	if err := m.updateResLimit(resLimit); err != nil {
 		return nil, err
 	}
 
@@ -489,26 +506,46 @@ func (m *WorkerManager) reloadConfig(
 	}, nil
 }
 
+// updateResLimit applies the cpu limit and stops the worker when it cannot: a worker that may exceed the limit CPM
+// set must not run. A host_veth deployment is an unprivileged container whose /sys/fs/cgroup is read-only, so
+// there a denied cgroup only warns, and the limit is left to the container's own resources.limits.
+func (m *WorkerManager) updateResLimit(resLimit worker.ResLimit) error {
+	err := m.worker.UpdateResLimit(resLimit)
+	if err == nil {
+		return nil
+	}
+	if m.workerCfg.ContainerCaptureMode == CaptureModeHostVeth &&
+		(errors.Is(err, fs.ErrPermission) || errors.Is(err, syscall.EROFS)) {
+		m.lg.Warn("cgroup not writable, cpu limit not applied, the container's resources.limits applies instead",
+			slogx.Error(err))
+		return nil
+	}
+	m.lg.Error("update resource limit failed, stopping worker", slogx.Error(err))
+	m.worker.Stop()
+	return err
+}
+
 func (m *WorkerManager) buildTasks(
 	res *SyncStrategyResponse,
 	daemonUUID string,
-	activeInstances []string,
+	targets NodeTargets,
 ) (*TaskBuildResult, error) {
-	numItems := res.NumItems(activeInstances)
+	numItems := res.NumItems(targets.Instances)
 	if numItems == 0 {
 		return &TaskBuildResult{}, nil
 	}
 
-	buffSizePerTask, err := m.getTaskBufferSizeMb(res, activeInstances)
+	buffSizePerTask, err := m.getTaskBufferSizeMb(res, targets.Instances)
 	if err != nil {
 		return nil, err
 	}
 
 	tb := &workerTaskBuilder{
-		tool:            m.tool,
-		daemonUUID:      daemonUUID,
-		activeInstances: activeInstances,
-		buffSize:        buffSizePerTask,
+		tool:       m.tool,
+		daemonUUID: daemonUUID,
+		targets:    targets,
+		hostVeth:   m.workerCfg.ContainerCaptureMode == CaptureModeHostVeth,
+		buffSize:   buffSizePerTask,
 	}
 
 	for _, strategy := range res.Strategy {

@@ -182,6 +182,7 @@ func NewCpmSyncer(ins *Instance, vp *viper.Viper, cpmClient *cpm.HttpClient) (*c
 			Pipeline: cpm.PipelineConfig{
 				MinBufferSizeMb: vp.GetUint64(VKey.Cpm.Worker.Memory.Pipeline.MinBufferSizeMb),
 			},
+			ContainerCaptureMode: vp.GetString(VKey.Cpm.Worker.ContainerCaptureMode),
 		},
 		tool.Tool{
 			GetContainerHostPidScript: vp.GetString(VKey.Tool.GetContainerHostPidScript),

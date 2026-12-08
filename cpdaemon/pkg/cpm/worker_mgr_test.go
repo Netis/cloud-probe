@@ -58,7 +58,7 @@ func TestWorkerManager(t *testing.T) {
 	}
 
 	{
-		_, err := mgr.Update(context.Background(), &res, "", []string{})
+		_, err := mgr.Update(context.Background(), &res, "", NodeTargets{})
 		require.NoError(t, err)
 
 		isAlive, err := mgr.IsAlive(context.Background())
@@ -70,7 +70,7 @@ func TestWorkerManager(t *testing.T) {
 	}
 
 	{
-		_, err := mgr.CreateIfDead(context.Background(), &res, "", []string{})
+		_, err := mgr.CreateIfDead(context.Background(), &res, "", NodeTargets{})
 		require.Error(t, err)
 		assert.ErrorContains(t, err, "worker is still running")
 	}
@@ -88,7 +88,7 @@ func TestWorkerManager(t *testing.T) {
 	}
 
 	{
-		_, err := mgr.CreateIfDead(context.Background(), &res, "", []string{})
+		_, err := mgr.CreateIfDead(context.Background(), &res, "", NodeTargets{})
 		require.NoError(t, err)
 
 		isAlive, err := mgr.IsAlive(context.Background())
@@ -107,7 +107,7 @@ func TestWorkerManager(t *testing.T) {
 		require.False(t, isAlive)
 		require.Zero(t, mgr.Pid())
 
-		_, err = mgr.CreateIfDead(context.Background(), &res, "", []string{})
+		_, err = mgr.CreateIfDead(context.Background(), &res, "", NodeTargets{})
 		require.NoError(t, err, "a killed worker is gone, not still running")
 	}
 }
@@ -150,7 +150,7 @@ func TestWorkerManager_startGate(t *testing.T) {
 			asked = append(asked, alloc)
 			return false
 		})
-		_, err := mgr.Update(ctx, &res, "", nil)
+		_, err := mgr.Update(ctx, &res, "", NodeTargets{})
 		assert.ErrorIs(t, err, ErrStartRefused)
 		assert.Equal(t, []RingAlloc{{NewCfgMb: 4, TotalCfgMb: 4, MemLimitMb: 256}}, asked)
 		alive, err := mgr.IsAlive(ctx)
@@ -163,7 +163,7 @@ func TestWorkerManager_startGate(t *testing.T) {
 	t.Run("allowed", func(t *testing.T) {
 		mgr := newMgr(t)
 		mgr.SetStartGate(func(context.Context, RingAlloc) bool { return true })
-		_, err := mgr.Update(ctx, &res, "", nil)
+		_, err := mgr.Update(ctx, &res, "", NodeTargets{})
 		require.NoError(t, err)
 		alive, err := mgr.IsAlive(ctx)
 		require.NoError(t, err)
@@ -346,7 +346,7 @@ func TestWorkerManager_createsControlSocketDir(t *testing.T) {
 
 	var res SyncStrategyResponse
 	require.NoError(t, testutils.LoadResultFromJSON("testdata/syncStrategy1.json", &res))
-	_, err := mgr.CreateIfDead(context.Background(), &res, "", []string{})
+	_, err := mgr.CreateIfDead(context.Background(), &res, "", NodeTargets{})
 	require.NoError(t, err)
 	assert.DirExists(t, sockDir)
 }

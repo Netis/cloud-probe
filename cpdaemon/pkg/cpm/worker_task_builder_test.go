@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/Netis/cloud-probe/cpdaemon/pkg/testutils"
+	"github.com/Netis/cloud-probe/cpdaemon/pkg/tool"
 	"github.com/Netis/cloud-probe/cpdaemon/pkg/worker"
 )
 
@@ -17,6 +18,15 @@ type testTool struct {
 	containerPids map[string]int
 	kvmInstances  []string
 	kvmInstNics   map[string][]string
+	// resolve answers ResolveContainerTargets; nil resolves nothing.
+	resolve func(reqs []tool.ContainerNic) (tool.ContainerResolution, error)
+}
+
+func (t testTool) ResolveContainerTargets(reqs []tool.ContainerNic) (tool.ContainerResolution, error) {
+	if t.resolve == nil {
+		return tool.ContainerResolution{}, nil
+	}
+	return t.resolve(reqs)
 }
 
 func (t testTool) GetContainerHostPid(containerId string) (int, error) {
@@ -44,10 +54,9 @@ func Test_workerTaskBuilder_1(t *testing.T) {
 	require.NoError(t, testutils.LoadResultFromJSON("testdata/syncStrategy1.json", &res))
 
 	tb := &workerTaskBuilder{
-		tool:            testTool{},
-		activeInstances: []string{},
-		daemonUUID:      "796d506a-46a1-4f4e-bd9a-6075a49ac9f8",
-		buffSize:        256,
+		tool:       testTool{},
+		daemonUUID: "796d506a-46a1-4f4e-bd9a-6075a49ac9f8",
+		buffSize:   256,
 	}
 	for _, strategy := range res.Strategy {
 		tb.addStrategy(strategy)
@@ -87,10 +96,9 @@ func Test_workerTaskBuilder_2(t *testing.T) {
 	require.NoError(t, testutils.LoadResultFromJSON("testdata/syncStrategy2.json", &res))
 
 	tb := &workerTaskBuilder{
-		tool:            testTool{},
-		daemonUUID:      "796d506a-46a1-4f4e-bd9a-6075a49ac9f8",
-		activeInstances: []string{},
-		buffSize:        256,
+		tool:       testTool{},
+		daemonUUID: "796d506a-46a1-4f4e-bd9a-6075a49ac9f8",
+		buffSize:   256,
 	}
 	for _, strategy := range res.Strategy {
 		tb.addStrategy(strategy)
@@ -150,7 +158,7 @@ func Test_workerTaskBuilder_dedupFingerprint(t *testing.T) {
 		}
 	}
 
-	tb := &workerTaskBuilder{tasks: []*worker.TaskConfig{newTask(), newTask()}}
+	tb := &workerTaskBuilder{tasks: []builtTask{{cfg: newTask()}, {cfg: newTask()}}}
 	tasks, warnings := tb.build()
 
 	assert.Len(t, warnings, 0)

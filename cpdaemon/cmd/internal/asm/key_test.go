@@ -28,6 +28,13 @@ func TestSetDefaults_memFuse(t *testing.T) {
 	assert.Equal(t, uint64(256), vp.GetUint64(VKey.Cpm.Worker.MemFuse.MinAvailableMb))
 }
 
+func TestSetDefaults_containerCaptureMode(t *testing.T) {
+	vp := viper.New()
+	SetDefaults(vp)
+	assert.Equal(t, "cpm.worker.container_capture_mode", VKey.Cpm.Worker.ContainerCaptureMode)
+	assert.Equal(t, "container_nic", vp.GetString(VKey.Cpm.Worker.ContainerCaptureMode))
+}
+
 // Every leaf key in a shipped example config must be a key cpdaemon reads; a misspelled key is
 // otherwise ignored without a warning.
 func TestExampleConfigKeysAreRead(t *testing.T) {

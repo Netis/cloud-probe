@@ -178,6 +178,9 @@ func (w *Worker) startProcess(wCfg *Config) error {
 	cmd.Dir = w.cfg.WorkDir
 	cmd.Stderr = newPipeWriter(newSlogOutput(w.lg))
 	cmd.Stdout = newPipeWriter(newSlogOutput(w.lg))
+	if passNetRaw(cmd) {
+		w.lg.Info("passing CAP_NET_RAW to worker as an ambient capability")
+	}
 
 	if err := cmd.Start(); err != nil {
 		return errors.Wrapf(err, "start worker %s failed", w.name)

@@ -108,6 +108,7 @@ var VKey = struct {
 				FailThreshold  string `json:"fail_threshold"`
 				MinAvailableMb string `json:"min_available_mb"`
 			} `json:"mem_fuse"`
+			ContainerCaptureMode string `json:"container_capture_mode"`
 		} `json:"worker"`
 	} `json:"cpm"`
 }{}
@@ -163,6 +164,9 @@ func SetDefaults(vp *viper.Viper) {
 	vp.SetDefault(VKey.Cpm.Worker.MemFuse.CheckInterval, 1*time.Second)
 	vp.SetDefault(VKey.Cpm.Worker.MemFuse.FailThreshold, 3)
 	vp.SetDefault(VKey.Cpm.Worker.MemFuse.MinAvailableMb, 256)
+
+	// container_nic | host_veth
+	vp.SetDefault(VKey.Cpm.Worker.ContainerCaptureMode, "container_nic")
 }
 
 func init() {

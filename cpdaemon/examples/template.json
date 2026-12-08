@@ -81,7 +81,8 @@
                 "check_interval": "1s",
                 "fail_threshold": 3,
                 "min_available_mb": 256
-            }
+            },
+            "container_capture_mode": "container_nic"
         }
     }
 }

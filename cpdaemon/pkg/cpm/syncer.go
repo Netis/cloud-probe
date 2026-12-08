@@ -71,13 +71,14 @@ type SyncerConfig struct {
 
 type Tool interface {
 	GetContainerHostPid(containerId string) (int, error)
+	ResolveContainerTargets(reqs []tool.ContainerNic) (tool.ContainerResolution, error)
 	GetKvmInstances() ([]string, error)
 	GetKvmInstanceNics(instanceName string) ([]string, error)
 }
 
 type IWorkerManager interface {
-	CreateIfDead(ctx context.Context, resp *SyncStrategyResponse, daemonUUID string, activeInstances []string) (*WorkerCreateResult, error)
-	Update(ctx context.Context, resp *SyncStrategyResponse, daemonUUID string, activeInstances []string) (*WorkerCreateResult, error)
+	CreateIfDead(ctx context.Context, resp *SyncStrategyResponse, daemonUUID string, targets NodeTargets) (*WorkerCreateResult, error)
+	Update(ctx context.Context, resp *SyncStrategyResponse, daemonUUID string, targets NodeTargets) (*WorkerCreateResult, error)
 	Stop() error
 	Kill() error
 	NicBufferTotalMb(resp *SyncStrategyResponse, activeInstances []string) (uint64, error)
@@ -113,9 +114,14 @@ type Syncer struct {
 
 	regResp              *RegisterResponse
 	syncResp             *SyncStrategyResponse
-	syncActiveInstances  []string
+	syncTargets          NodeTargets
 	workerCreateWarnings []error
 	bufferSizePerTask    uint64
+
+	// hostVeth resolves containers to host veths (container_capture_mode host_veth).
+	hostVeth        bool
+	resolveLog      map[tool.ContainerNic]string
+	resolveRoundErr string
 
 	lastStats [2]StatsWithPid
 
@@ -218,7 +224,12 @@ func NewSyncer(
 	}
 
 	workerMgr := NewWorkerManager(workerCfg, tool)
-	return newSyncer(client, workerMgr, tool, cfg, workerCfg.Memory.DefaultLimitMb)
+	s, err := newSyncer(client, workerMgr, tool, cfg, workerCfg.Memory.DefaultLimitMb)
+	if err != nil {
+		return nil, err
+	}
+	s.hostVeth = workerCfg.ContainerCaptureMode == CaptureModeHostVeth
+	return s, nil
 }
 
 func newSyncer(
@@ -364,7 +375,7 @@ func (s *Syncer) detectNicChange(ctx context.Context) {
 
 func (s *Syncer) resetSyncState() {
 	s.syncResp = nil
-	s.syncActiveInstances = nil
+	s.syncTargets = NodeTargets{}
 	s.workerCreateWarnings = nil
 	s.bufferSizePerTask = 0
 }
@@ -562,12 +573,8 @@ func (s *Syncer) applyStrategy(ctx context.Context, res *SyncStrategyResult) err
 			return nil
 		}
 		if !alive && s.syncResp != nil {
-			activeInstances, err := s.activeInstancesIfRequired(s.syncResp)
-			if err != nil {
-				s.lg.Error("get active instances failed", slogx.Error(err))
-			}
-
-			numItems := s.syncResp.NumItems(activeInstances)
+			targets := s.resolveTargets(s.syncResp)
+			numItems := s.syncResp.NumItems(targets.Instances)
 			if numItems == 0 {
 				return nil
 			}
@@ -577,7 +584,7 @@ func (s *Syncer) applyStrategy(ctx context.Context, res *SyncStrategyResult) err
 				slog.Int("numItems", numItems),
 			)
 
-			cr, err := s.workerMgr.CreateIfDead(ctx, s.syncResp, s.daemonUUID, activeInstances)
+			cr, err := s.workerMgr.CreateIfDead(ctx, s.syncResp, s.daemonUUID, targets)
 			if s.refusedByFuse(ctx, err) {
 				return nil
 			}
@@ -586,11 +593,11 @@ func (s *Syncer) applyStrategy(ctx context.Context, res *SyncStrategyResult) err
 			}
 			s.workerCreateWarnings = cr.Warnings
 			s.bufferSizePerTask = cr.BuffSizePerTask
-			s.syncActiveInstances = activeInstances
+			s.syncTargets = targets
 			return nil
 		}
 
-		return s.updateIfInstanceChanged(ctx)
+		return s.updateIfTargetsChanged(ctx)
 	}
 
 	if !s.fuseAllowsStrategy(ctx, res.Response) {
@@ -599,15 +606,12 @@ func (s *Syncer) applyStrategy(ctx context.Context, res *SyncStrategyResult) err
 		return nil
 	}
 
-	activeInstances, err := s.activeInstancesIfRequired(res.Response)
-	if err != nil {
-		s.lg.Error("get active instances failed", slogx.Error(err))
-	}
+	targets := s.resolveTargets(res.Response)
 
 	s.lg.Info(
 		"strategy changed",
 		slog.Int("version", int(res.Response.Version)),
-		slog.Int("numItems", res.Response.NumItems(activeInstances)),
+		slog.Int("numItems", res.Response.NumItems(targets.Instances)),
 	)
 	if b, err := json.Marshal(res.Response); err == nil {
 		s.lg.Debug("strategy", slog.String("strategy", string(b)))
@@ -615,72 +619,97 @@ func (s *Syncer) applyStrategy(ctx context.Context, res *SyncStrategyResult) err
 		s.lg.Debug("strategy", slog.Any("strategy", res.Response))
 	}
 
-	cr, err := s.workerMgr.Update(ctx, res.Response, s.daemonUUID, activeInstances)
+	cr, err := s.workerMgr.Update(ctx, res.Response, s.daemonUUID, targets)
 	if s.refusedByFuse(ctx, err) {
 		// Advance the version; the content waits for a clear.
 		s.syncResp = res.Response
-		s.syncActiveInstances = activeInstances
+		s.syncTargets = targets
 		return nil
 	}
 	if err != nil {
 		return err
 	}
 	s.syncResp = res.Response
-	s.syncActiveInstances = activeInstances
+	s.syncTargets = targets
 	s.workerCreateWarnings = cr.Warnings
 	s.bufferSizePerTask = cr.BuffSizePerTask
 	return nil
 }
 
-func (s *Syncer) updateIfInstanceChanged(ctx context.Context) error {
-	if s.syncResp == nil || !s.syncResp.HasInstances() {
+// updateIfTargetsChanged updates the worker when what the unchanged strategy captures changed on the node: a KVM
+// instance started or stopped, or, in host_veth mode, a container's host veth changed. It also retries the
+// container interfaces that failed to resolve before.
+func (s *Syncer) updateIfTargetsChanged(ctx context.Context) error {
+	if s.syncResp == nil {
 		return nil
 	}
 
-	activeInstances, err := s.tool.GetKvmInstances()
-	if err != nil {
-		s.lg.Error("get active instances failed", slogx.Error(err))
-		return nil
-	}
-
-	needUpdate := func() bool {
-		for _, strategy := range s.syncResp.Strategy {
-			for _, instanceName := range strategy.InstanceNames {
-				syncExists := slices.Contains(s.syncActiveInstances, instanceName)
-				currExists := slices.Contains(activeInstances, instanceName)
-				if syncExists != currExists {
-					return true
-				}
-			}
+	targets := s.syncTargets
+	instancesChanged := false
+	if s.syncResp.HasInstances() {
+		activeInstances, err := s.tool.GetKvmInstances()
+		if err != nil {
+			s.lg.Error("get active instances failed", slogx.Error(err))
+		} else {
+			instancesChanged = s.instancesChanged(activeInstances)
+			targets.Instances = activeInstances
 		}
-		return false
-	}()
-	if !needUpdate {
+	}
+	containersChanged := false
+	if s.hostVeth {
+		targets.Containers = s.resolveContainers(s.syncResp, s.syncTargets.Containers)
+		containersChanged = !sameCaptureTargets(s.syncTargets.Containers, targets.Containers)
+	}
+	if !instancesChanged && !containersChanged {
 		return nil
 	}
 
 	s.lg.Info(
-		"instances changed, will restart worker",
-		slog.Int("numItems", s.syncResp.NumItems(activeInstances)),
+		"capture targets changed, will update worker",
+		slog.Bool("instances_changed", instancesChanged),
+		slog.Bool("containers_changed", containersChanged),
+		slog.Int("numItems", s.syncResp.NumItems(targets.Instances)),
 	)
-	cr, err := s.workerMgr.Update(ctx, s.syncResp, s.daemonUUID, activeInstances)
+	cr, err := s.workerMgr.Update(ctx, s.syncResp, s.daemonUUID, targets)
 	if s.refusedByFuse(ctx, err) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	s.syncActiveInstances = activeInstances
+	s.syncTargets = targets
 	s.workerCreateWarnings = cr.Warnings
 	s.bufferSizePerTask = cr.BuffSizePerTask
 	return nil
 }
 
-func (s *Syncer) activeInstancesIfRequired(resp *SyncStrategyResponse) ([]string, error) {
-	if !resp.HasInstances() {
-		return nil, nil
+func (s *Syncer) instancesChanged(activeInstances []string) bool {
+	for _, strategy := range s.syncResp.Strategy {
+		for _, instanceName := range strategy.InstanceNames {
+			syncExists := slices.Contains(s.syncTargets.Instances, instanceName)
+			currExists := slices.Contains(activeInstances, instanceName)
+			if syncExists != currExists {
+				return true
+			}
+		}
 	}
-	return s.tool.GetKvmInstances()
+	return false
+}
+
+// resolveTargets finds the capture targets of resp on the node.
+func (s *Syncer) resolveTargets(resp *SyncStrategyResponse) NodeTargets {
+	var targets NodeTargets
+	if resp.HasInstances() {
+		activeInstances, err := s.tool.GetKvmInstances()
+		if err != nil {
+			s.lg.Error("get active instances failed", slogx.Error(err))
+		}
+		targets.Instances = activeInstances
+	}
+	if s.hostVeth {
+		targets.Containers = s.resolveContainers(resp, s.syncTargets.Containers)
+	}
+	return targets
 }
 
 // fuseAllowsStrategy hands the fuse fields of a changed strategy to the fuse and reports whether the strategy may be
@@ -806,7 +835,7 @@ func (s *Syncer) onFuseTick(ctx context.Context) {
 	if alive, _ := s.workerMgr.IsAlive(ctx); !alive {
 		return
 	}
-	r, err := s.fuseReading(ctx, s.syncResp, s.syncActiveInstances)
+	r, err := s.fuseReading(ctx, s.syncResp, s.syncTargets.Instances)
 	if err != nil {
 		s.fuseLg.Error("read mem available failed", slogx.Error(err))
 		return
@@ -861,7 +890,7 @@ func (s *Syncer) memFuseEntry() *MemFuseEntry {
 	e := &MemFuseEntry{State: state.String(), MinAvailableMb: s.cfg.MemFuse.MinAvailableMb}
 	if snap == nil {
 		if s.syncResp != nil {
-			nicCfg, _ := s.workerMgr.NicBufferTotalMb(s.syncResp, s.syncActiveInstances)
+			nicCfg, _ := s.workerMgr.NicBufferTotalMb(s.syncResp, s.syncTargets.Instances)
 			e.NicBufferMb = memfuse.NicBufferMb(nicCfg)
 		}
 		return e

@@ -35,6 +35,9 @@ type testWorkerManagerRecoder struct {
 	gate         StartGate
 	ringCfgMb    uint64
 	newRingCfgMb uint64
+
+	// targets is what the last CreateIfDead or Update was given.
+	targets NodeTargets
 }
 
 func (r *testWorkerManagerRecoder) allowLocked(ctx context.Context, newMb uint64) bool {
@@ -66,10 +69,11 @@ func (r *testWorkerManagerRecoder) CreateIfDead(
 	ctx context.Context,
 	resp *SyncStrategyResponse,
 	daemonUUID string,
-	activeInstances []string,
+	targets NodeTargets,
 ) (*WorkerCreateResult, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.targets = targets
 	if r.isAlive {
 		r.calls = append(r.calls, "CreateIfDead")
 		return &WorkerCreateResult{}, nil
@@ -93,10 +97,11 @@ func (r *testWorkerManagerRecoder) Update(
 	ctx context.Context,
 	resp *SyncStrategyResponse,
 	daemonUUID string,
-	activeInstances []string,
+	targets NodeTargets,
 ) (*WorkerCreateResult, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.targets = targets
 	newMb := r.newRingCfgMb
 	if !r.isAlive {
 		newMb = r.ringCfgMb

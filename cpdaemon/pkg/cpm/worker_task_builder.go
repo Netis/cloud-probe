@@ -14,17 +14,26 @@ import (
 	flag "github.com/spf13/pflag"
 
 	"github.com/Netis/cloud-probe/cpdaemon/pkg/common"
+	"github.com/Netis/cloud-probe/cpdaemon/pkg/tool"
 	"github.com/Netis/cloud-probe/cpdaemon/pkg/worker"
 )
 
 type workerTaskBuilder struct {
-	tool            Tool
-	daemonUUID      string
-	activeInstances []string
-	buffSize        uint64
+	tool       Tool
+	daemonUUID string
+	targets    NodeTargets
+	// hostVeth captures containers on their host veth (container_capture_mode host_veth) instead of entering their netns.
+	hostVeth bool
+	buffSize uint64
 
 	warnings []error
-	tasks    []*worker.TaskConfig
+	tasks    []builtTask
+}
+
+type builtTask struct {
+	cfg *worker.TaskConfig
+	// fpExtra takes part in the fingerprint only and is not sent to cpworker.
+	fpExtra map[string]string
 }
 
 func (b *workerTaskBuilder) addStrategy(strategy StrategyEntry) {
@@ -54,6 +63,10 @@ func (b *workerTaskBuilder) addStrategy(strategy StrategyEntry) {
 }
 
 func (b *workerTaskBuilder) addContainerIds(strategy StrategyEntry) {
+	if b.hostVeth {
+		b.addHostVethContainers(strategy)
+		return
+	}
 	var idx int
 	for _, cId := range strategy.ContainerIds {
 		containerId, nics := decodeContainerId(cId)
@@ -90,7 +103,69 @@ func (b *workerTaskBuilder) addContainerId(strategy StrategyEntry, hostPid int, 
 		b.warnings = append(b.warnings, err)
 		return
 	}
-	b.tasks = append(b.tasks, task)
+	b.tasks = append(b.tasks, builtTask{cfg: task})
+}
+
+// addHostVethContainers adds a task per container interface on its host veth, resolved by the syncer. A host veth
+// is captured once per strategy: several containers of a Pod, or the old and new id of a restarted container,
+// resolve to the same veth. Every container interface keeps its observation index whether or not it gets a task.
+func (b *workerTaskBuilder) addHostVethContainers(strategy StrategyEntry) {
+	var idx int
+	captured := map[int]bool{}
+	for _, cId := range strategy.ContainerIds {
+		containerId, nics := decodeContainerId(cId)
+		if containerId == "" {
+			b.warnings = append(b.warnings, errors.Errorf("invalid container id: %s", cId))
+			continue
+		}
+		if !tool.IsContainerId(containerId) {
+			b.warnings = append(b.warnings, errors.Errorf("invalid container id: %s, want 12 to 64 hex digits", cId))
+			idx += len(nics)
+			continue
+		}
+		for _, nic := range nics {
+			obsIdx := idx
+			idx++
+			target, ok := b.targets.Containers[tool.ContainerNic{ContainerId: containerId, Nic: nic}]
+			if !ok {
+				b.warnings = append(b.warnings, errors.Errorf("container %s interface %s: host veth not resolved", containerId, nic))
+				continue
+			}
+			if captured[target.Ifindex] {
+				continue
+			}
+			if b.addHostVethTask(strategy, containerId, nic, target, obsIdx) {
+				captured[target.Ifindex] = true
+			}
+		}
+	}
+}
+
+func (b *workerTaskBuilder) addHostVethTask(
+	strategy StrategyEntry,
+	containerId, nic string,
+	target tool.ContainerTarget,
+	obsIdx int,
+) bool {
+	item := taskItem{
+		typ:         TaskTypeContainer,
+		nicName:     target.Name,
+		obsIdx:      obsIdx,
+		dumpSubDirs: []string{containerId, nic},
+		pod:         &podInterface{nic: nic, addrs: target.PodAddrs},
+	}
+	task, err := b.newTaskConfig(strategy, item)
+	if err != nil {
+		b.warnings = append(b.warnings, errors.WithMessagef(err, "container %s interface %s", containerId, nic))
+		return false
+	}
+	// A veth recreated under the same name is a new interface; the old capture handle is dead. The ifindex makes
+	// cpworker replace the task instead of keeping it.
+	b.tasks = append(b.tasks, builtTask{
+		cfg:     task,
+		fpExtra: map[string]string{"host_ifindex": strconv.Itoa(target.Ifindex)},
+	})
+	return true
 }
 
 func (b *workerTaskBuilder) addInterfaceName(strategy StrategyEntry, interfaceName string, obsIdx int) {
@@ -107,11 +182,11 @@ func (b *workerTaskBuilder) addInterfaceName(strategy StrategyEntry, interfaceNa
 		return
 	}
 
-	b.tasks = append(b.tasks, task)
+	b.tasks = append(b.tasks, builtTask{cfg: task})
 }
 
 func (b *workerTaskBuilder) addInstanceName(strategy StrategyEntry, instanceName string, obsIdx int) {
-	if !slices.Contains(b.activeInstances, instanceName) {
+	if !slices.Contains(b.targets.Instances, instanceName) {
 		b.warnings = append(b.warnings, errors.Errorf("instance name not found: %s", instanceName))
 		return
 	}
@@ -138,7 +213,7 @@ func (b *workerTaskBuilder) addInstanceName(strategy StrategyEntry, instanceName
 		return
 	}
 
-	b.tasks = append(b.tasks, task)
+	b.tasks = append(b.tasks, builtTask{cfg: task})
 }
 
 func (b *workerTaskBuilder) newTaskConfig(strategy StrategyEntry, item taskItem) (*worker.TaskConfig, error) {
@@ -331,7 +406,87 @@ func (b *workerTaskBuilder) newTaskConfig(strategy StrategyEntry, item taskItem)
 	if item.netns != "" {
 		task.Capturer.Libpcap.Netns = lo.ToPtr(item.netns)
 	}
+	if item.pod != nil {
+		if err := rewriteForHostVeth(&task, *item.pod); err != nil {
+			return nil, err
+		}
+	}
 	return &task, nil
+}
+
+// rewriteForHostVeth adapts what cpworker derives from the capture interface. On the host veth, "auto" would judge
+// direction by the veth's MAC, which is not the Pod's, and nic.<if> would resolve in the host netns. Both are given
+// the Pod interface's addresses instead; a task that has neither needs no address.
+func rewriteForHostVeth(task *worker.TaskConfig, pod podInterface) error {
+	if rp := task.ReqPattern; rp != nil {
+		switch rp.Type {
+		case worker.ReqPatternType_AUTO:
+			if len(pod.addrs) == 0 {
+				return errors.Errorf("pod interface %s has no address, cannot rewrite the auto direction rule", pod.nic)
+			}
+			// Non-IP frames, which auto gave a direction by MAC, get none.
+			task.ReqPattern = &worker.ReqPatternConfig{
+				Type:   worker.ReqPatternType_CUSTOM,
+				Custom: &worker.CustomReqPatternConfig{Pattern: podHostPattern(pod.addrs)},
+			}
+		case worker.ReqPatternType_CUSTOM:
+			pattern, err := replaceNicMacros(rp.Custom.Pattern, pod)
+			if err != nil {
+				return errors.WithMessage(err, "reqPattern")
+			}
+			rp.Custom.Pattern = pattern
+		}
+	}
+	if bpf := task.Capturer.Libpcap.Bpf; bpf != nil {
+		replaced, err := replaceNicMacros(*bpf, pod)
+		if err != nil {
+			return errors.WithMessage(err, "bpf")
+		}
+		task.Capturer.Libpcap.Bpf = lo.ToPtr(replaced)
+	}
+	return nil
+}
+
+// podHostPattern matches every address of the Pod interface. Matching only the first would miss the Pod IP when
+// another address sorts before it, such as a VIP on the Pod's lo, which a /32 CNI leaves no way to tell from it.
+func podHostPattern(addrs []netip.Addr) string {
+	hosts := make([]string, len(addrs))
+	for i, a := range addrs {
+		hosts[i] = "host " + a.String()
+	}
+	return strings.Join(hosts, " or ")
+}
+
+// replaceNicMacros replaces the nic.<if> tokens of a bpf or req pattern with the Pod interface's first address,
+// IPv4 first, as cpworker does with the interfaces of its netns (bpf_util.c: a token starts at the beginning or
+// after whitespace or a parenthesis and ends at one). Only the captured Pod interface is known here, so a token
+// naming another interface is an error rather than a filter on the wrong address.
+func replaceNicMacros(s string, pod podInterface) (string, error) {
+	const prefix = "nic."
+	isDelim := func(c byte) bool { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '(' || c == ')' }
+	var out strings.Builder
+	for i := 0; i < len(s); {
+		if !strings.HasPrefix(s[i:], prefix) || (i > 0 && !isDelim(s[i-1])) {
+			out.WriteByte(s[i])
+			i++
+			continue
+		}
+		end := i + len(prefix)
+		for end < len(s) && !isDelim(s[end]) {
+			end++
+		}
+		name := s[i+len(prefix) : end]
+		if name != pod.nic {
+			return "", errors.Errorf("%s%s: only nic.%s, the captured pod interface, is supported in host_veth mode",
+				prefix, name, pod.nic)
+		}
+		if len(pod.addrs) == 0 {
+			return "", errors.Errorf("%s%s: pod interface has no address", prefix, name)
+		}
+		out.WriteString(pod.addrs[0].String())
+		i = end
+	}
+	return out.String(), nil
 }
 
 // Limits that cpworker enforces on the values below (cpworker/src/config.c).
@@ -448,8 +603,14 @@ func usesVni1(strategy StrategyEntry) bool {
 
 func (b *workerTaskBuilder) build() ([]*worker.TaskConfig, []error) {
 	fingerprints := make(map[string]struct{})
-	for _, task := range b.tasks {
+	tasks := make([]*worker.TaskConfig, 0, len(b.tasks))
+	for _, t := range b.tasks {
+		task := t.cfg
+		tasks = append(tasks, task)
 		labels := task.FingerPrintLables()
+		for k, v := range t.fpExtra {
+			labels[k] = v
+		}
 		seq := 1
 		for {
 			fingerprint := common.LabelsToFingerprint(labels).UUID().String()
@@ -463,7 +624,7 @@ func (b *workerTaskBuilder) build() ([]*worker.TaskConfig, []error) {
 			seq++
 		}
 	}
-	return b.tasks, b.warnings
+	return tasks, b.warnings
 }
 
 func decodeContainerId(containerId string) (string, []string) {
@@ -502,9 +663,16 @@ type taskItem struct {
 	typ     TaskType
 	nicName string
 	netns   string
+	// pod is the Pod interface behind a host veth task, nil otherwise.
+	pod *podInterface
 
 	obsIdx      int
 	dumpSubDirs []string
+}
+
+type podInterface struct {
+	nic   string
+	addrs []netip.Addr // IPv4 first
 }
 
 /*
