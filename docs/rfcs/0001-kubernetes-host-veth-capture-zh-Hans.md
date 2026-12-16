@@ -1,7 +1,7 @@
 # RFC 0001：Kubernetes DaemonSet 通过宿主机侧 veth 抓取容器流量
 
 状态：Draft
-日期：2026-12-07
+日期：2026-12-07（2026-12-16 补充 OpenShift 实测）
 适用范围：`cpdaemon`、镜像构建（cpbuild）以及 Kubernetes DaemonSet 部署
 
 ## 摘要
@@ -33,7 +33,9 @@ cpworker 不需要修改。代价落在 cpdaemon 和镜像上：cpdaemon 要负�
 
 本方案是新增模式：cpdaemon 配置 `cpm.worker.container_capture_mode` 默认 `container_nic`，现有部署的行为、任务指纹都不变；只有显式配置 `host_veth` 才走本文的路径。
 
-解析路径已在 Ubuntu（内核 7.0）和 CentOS 7.4 / 7.9（内核 3.10.0-693 / 3.10.0-1160）上以无 capability 的普通用户验证通过。客户的实际平台是 OpenShift（CRI-O、OVN-Kubernetes、SELinux enforcing），这部分目前只有源码推导和模拟，没有实测，见"验证记录"。
+解析路径已在 Ubuntu（内核 7.0）和 CentOS 7.4 / 7.9（内核 3.10.0-693 / 3.10.0-1160）上以无 capability 的普通用户验证通过。客户的实际平台是 OpenShift（CRI-O、OVN-Kubernetes、SELinux enforcing），已在 OCP 4.20 上端到端验证通过，客户 SCC 节选中的各项无需放宽，见"OpenShift 端到端验证"。
+
+有一个未解决的问题：OVN-Kubernetes 在宿主机侧 veth 上打开了 UDP GRO，Pod 连续发出的 UDP 报文会被合并成一帧抓到，过大的帧还会被截断，见"OVN-Kubernetes 上 UDP 报文被合并和截断"。
 
 ## 背景
 
@@ -123,7 +125,7 @@ runAsUser: MustRunAsNonRoot
 | `readOnlyRootFilesystem: true` | cpdaemon 的 uuid、pid、配置、控制 socket 都要改到 emptyDir |
 | `seccompProfiles: runtime/default` | `AF_PACKET`、`AF_NETLINK` 在默认 profile 白名单内；本方案不再调用 `setns` |
 
-SCC 的 `volumes` 列表是否允许 emptyDir，节选中没有给出，需要向客户确认。
+SCC 的 `volumes` 列表是否允许 emptyDir，节选中没有给出，需要向客户确认。在 OCP 4.20 上用只含 `emptyDir` 的 `volumes` 列表实测可以准入，不需要其它卷类型。
 
 ## 目标
 
@@ -210,7 +212,7 @@ kubelet 让 runtime 为每个容器建一个 cgroup，路径由 Pod UID 和容�
 | Docker, systemd driver | `docker-<id>.scope` | 10.1.1.48 实测 |
 | containerd CRI, systemd driver | `cri-containerd-<id>.scope` | 172.16.202.152 实测 |
 | Docker / containerd, cgroupfs driver | `/kubepods/.../<id>` | 文档 |
-| CRI-O | `crio-<id>.scope` | CRI-O 源码 |
+| CRI-O, systemd driver | `crio-<id>.scope` | OCP 4.20 实测 |
 
 `/proc/<pid>/cgroup` 权限为 0444，内核不做 ptrace 检查，任何用户都可读。与之对比，`/proc/<pid>/ns/net`、`environ`、`root` 要求 `ptrace_may_access`，对不同 uid 的进程会被拒绝。
 
@@ -433,9 +435,9 @@ cpdaemon 是静态链接的 Go 程序，进入 secure-exec 不影响它自身的
 | containerd 1.6.14（172.16.202.152） | 含 `NET_RAW` | `NET_RAW` | 抓包正常 |
 | Docker 20.10.17 + dockershim（172.16.202.26） | 空 | 空 | cpworker `socket: Operation not permitted` |
 | Docker 20.10.17，`allowPrivilegeEscalation: true` | 空 | `NET_RAW`（不受 `no_new_privs` 限制，直接取文件能力） | 抓包正常 |
-| CRI-O（OpenShift） | 按源码推导含 `NET_RAW` | 未实测 | 待 OpenShift 验证 |
+| CRI-O 1.33.13（OCP 4.20） | 含 `NET_RAW`（由 `CapPrm` 反推） | `NET_RAW` | 抓包正常 |
 
-所以 Docker 运行时的集群需要 `allowPrivilegeEscalation: true`，其余保持不变；这只影响能否获得镜像里声明的 `NET_RAW`，不会得到更多能力。客户的 OpenShift 用 CRI-O，在 OpenShift 上必须先确认 cpdaemon 的 `CapPrm` 含 `NET_RAW`（`grep Cap /proc/$(pidof cpdaemon)/status`）。
+所以 Docker 运行时的集群需要 `allowPrivilegeEscalation: true`，其余保持不变；这只影响能否获得镜像里声明的 `NET_RAW`，不会得到更多能力。客户的 OpenShift 用 CRI-O，实测 `allowPrivilegeEscalation: false` 可用；客户的版本与实测版本不同时，部署后先确认 cpdaemon 的 `CapPrm` 含 `NET_RAW`（`grep Cap /proc/<cpdaemon 的 PID>/status`）。
 
 ### 7. 模式配置
 
@@ -519,7 +521,7 @@ spec:
 
 **UID 必须在节点上唯一。** 上面"读不到、不能发信号"只对不同 uid 的进程成立。内核判断信号和 `/proc` 敏感文件的权限时只比较数字 UID，不区分容器。实测同 UID 时可以发信号、读 `environ`、经 `/proc/<pid>/root` 浏览对方文件系统；在测试集群的真实 Pod 上，uid 33 对 apache worker 的 `kill -0` 被允许。方向是 cloud-probe 能影响别人：业务 Pod 没有 hostPID，看不到 cloud-probe 的进程。这不影响抓包功能，但影响对客户的安全承诺。`runAsUser` 应取 cloud-probe 所在 namespace 的 UID 区间内的值，或与客户约定的专用值，不要用 1000、1001、65534 这类常见值。
 
-**CRI-O 下该 Pod 不受 SELinux 约束。** CRI-O 对 hostPID 或 hostIPC 的 Pod 清空进程标签，容器以 `spc_t` 运行；hostNetwork 在默认配置下也是如此。这是 `/proc` 扫描能通过 SELinux 的原因，也意味着 OpenShift 的 SELinux 隔离对这个 Pod 不起作用，剩下的隔离只有 UID 和 capability。当前的 `privileged` 部署同样是 `spc_t`，所以这不是新增暴露，但不应被描述成"受 SELinux 约束"。
+**CRI-O 下该 Pod 不受 SELinux 约束。** CRI-O 对 hostPID 或 hostIPC 的 Pod 清空进程标签，容器以 `spc_t` 运行；hostNetwork 在默认配置下也是如此。这是 `/proc` 扫描能通过 SELinux 的原因，也意味着 OpenShift 的 SELinux 隔离对这个 Pod 不起作用，剩下的隔离只有 UID 和 capability。当前的 `privileged` 部署同样是 `spc_t`，所以这不是新增暴露，但不应被描述成"受 SELinux 约束"。OCP 4.20 实测：节点 SELinux 为 Enforcing，SCC 的 `seLinuxContext` 设为 `MustRunAs`，cpdaemon 和 cpworker 的标签仍是 `system_u:system_r:spc_t:s0`，业务容器是 `container_t`。
 
 与当前 `privileged: true` 加 runtime socket 的部署相比，是从节点 root 降到"进程和 Pod 网络信息可见加抓包"。
 
@@ -547,6 +549,7 @@ spec:
 | containerd 且 SELinux enforcing | 按源码和 SELinux 策略推断：containerd 对 hostPID Pod 保留 `container_t` 和 MCS 分类，读其它进程的 `/proc` 会被拒绝且不产生审计日志。不支持，除非为该 Pod 指定不受限的 SELinux 类型 |
 | Calico eBPF 数据面，`bpfRedirectToPeer` 启用（3.32 起为默认） | 进 Pod 方向的包绕过宿主机 veth，只能抓到 Pod 发出的方向。不支持 |
 | Cilium eBPF host routing | 使用同一内核机制（`bpf_redirect_peer`），预期同样只有单向。不支持 |
+| 宿主机 veth 打开了 `rx-udp-gro-forwarding`（OVN-Kubernetes 默认） | Pod 连续发出的 UDP 报文被合并成一帧，超过 snaplen 的部分被截断。见"风险" |
 | OVN-Kubernetes 硬件卸载、DPU 模式 | Pod 流量不经过宿主机 veth。不支持 |
 | Docker 运行时且 `allowPrivilegeEscalation: false` | Docker 不把 `capabilities.add` 给非 root 进程的 permitted 集，文件能力在 `no_new_privs` 下无效，cpworker 打不开抓包 socket。Docker 集群需设 `allowPrivilegeEscalation: true` |
 
@@ -554,15 +557,67 @@ spec:
 
 ### 静默的单向或缺失
 
-上表最后几项的共同问题是 veth 能找到、抓包计数也在增长，但流量不完整，不会报错。实现阶段应评估一个自检：对比 cpworker 的抓包计数与 `/proc/<pid>/net/dev` 中 Pod 侧接口的收发计数，差距明显时告警。该自检尚未验证。
+上表中 eBPF redirect、硬件卸载等几项的共同问题是 veth 能找到、抓包计数也在增长，但流量不完整，不会报错。实现阶段应评估一个自检：对比 cpworker 的抓包计数与 `/proc/<pid>/net/dev` 中 Pod 侧接口的收发计数，差距明显时告警。该对比方法在 OCP 4.20 上手工做过，包数能逐包对上；自检本身没有实现。它发现不了 UDP 合并后的截断，因为截断不改变抓包计数。
 
 ### 报文形态差异
 
 宿主机 veth 与 Pod `eth0` 通常看到相同的二层报文，但 NAT、tc/eBPF、offload 和 bridge 行为可能造成差异。验收应覆盖 Pod 出网、Service、NodePort、跨节点和网络策略流量。
 
-### OpenShift 行为未实测
+### OVN-Kubernetes 上 UDP 报文被合并和截断
 
-客户平台上的 SCC 准入、CRI-O cgroup 布局、SELinux 标签和 OVN-Kubernetes 数据路径目前来自源码推导，见"尚未验证的项"。在 OpenShift 上实测之前不能对客户承诺。
+状态：未解决，处理方式待定。
+
+**现象。** OCP 4.20（内核 5.14.0-570）上，对同一个 Pod 同时用两种模式抓同一组 DNS 流量（10 次 `nslookup`，共 20 个查询，A 和 AAAA 各 10 个）：
+
+| 抓包位置 | 查询：包数 | 查询：UDP 载荷合计 | 查询：各包载荷 | 响应：包数 |
+| --- | --- | --- | --- | --- |
+| Pod 内 `eth0`（container_nic） | 20 | 1080 字节 | 54 字节 × 20 | 19 |
+| 宿主机 veth（host_veth） | 11 | 1080 字节 | 108 字节 × 9，54 字节 × 2 | 19 |
+
+108 字节的包里是首尾相接的两条完整 DNS 查询，IP 和 UDP 头的长度字段也是合并后的值。字节没有丢，丢的是报文边界。
+
+**原因。** 内核 GRO 把连续到达的同一条流的 UDP 报文拼成一个大包，转发时只处理一次，交付前再按原边界拆开，所以业务收发不受影响。OVN-Kubernetes 在宿主机侧 veth 上打开了 `rx-udp-gro-forwarding`，Pod 内 `eth0` 上该特性是关闭的（`ethtool -k` 实测）。两种模式的抓包点分别在合并之前和之后：
+
+```text
+Pod eth0 发送              <- container_nic 抓包点，每个报文一帧
+    │
+宿主机 veth 接收，UDP GRO 合并
+    │
+宿主机协议栈 / OVS         <- host_veth 抓包点，合并后的一帧
+```
+
+flannel 测试集群的内核是 3.10，没有这个特性，所以此前没有发现。
+
+**截断。** cpworker 的 snaplen 默认 2048 字节，合并后的帧超过它就被截断。从 Pod 连续发 100 个报文，host_veth 抓到的结果：
+
+| 每个报文的载荷 | 抓到的帧数 | 各帧的 UDP 长度 | 各帧实际抓到的 UDP 载荷 |
+| --- | --- | --- | --- |
+| 300 字节 | 2 | 10808、19208 | 2006 字节 × 2，约 87% 的载荷丢失 |
+| 1000 字节 | 2 | 42008、58008 | 2006 字节 × 2，约 96% 的载荷丢失 |
+
+这种截断不计入 cpworker 的丢包统计，不会告警。
+
+**两种模式、两个方向：**
+
+| 方向 | container_nic | host_veth |
+| --- | --- | --- |
+| Pod 发出 | 不合并 | 合并，大帧截断（均已实测） |
+| Pod 收到 | 合并（实测：两种模式都抓到 147 + 106 = 253 字节的合并响应） | 合并（同左） |
+
+收方向的报文在发送方一侧就已合并，到达 Pod `eth0` 时仍是合并状态。所以该问题在 OVN-Kubernetes 上本来就存在，host_veth 把它从收方向扩大到了两个方向。收方向的大帧按同样原理也会被截断，没有实测。
+
+**影响。** 按"一个 UDP 包等于一条消息"解码的后端会漏掉合并包里第一条之后的消息，受影响的是 DNS、syslog、RTP 等 UDP 流量，UDP 的包数和包长统计也会失真。TCP 按字节流重组，合并本身不影响它。
+
+**TCP 大帧同样被截断。** TCP 的 TSO/GRO 也会产生超过 2048 字节的帧。20 MB 的跨节点 TCP 传输，接收方节点上的 cpworker 两轮分别只抓到约 2.9 MB 和 3.7 MB（`cap_bytes` 增量），包数则与 Pod `eth0` 逐包相等。这是 snaplen 默认值造成的。两侧网卡的包数相同，推断 container_nic 模式也一样，但没有对比实测。需要完整 TCP 载荷时要调大 snaplen。
+
+**可选的处理方式：**
+
+| 方式 | 效果 | 代价 |
+| --- | --- | --- |
+| cpworker 按内核给出的分段大小把合并包拆回原报文（建议） | UDP 的合并和截断都能解决，两种模式都受益 | 要改 cpworker，突破本 RFC 的非目标。分段大小可由 `AF_PACKET` 的 `PACKET_VNET_HDR` 取得，libpcap 没有暴露它，需要另写抓包路径；可行性未验证 |
+| 在策略的启动参数里用 `-s` 调大 snaplen | 减轻 UDP 和 TCP 的截断，不解决 UDP 合并 | 输出的单包变大，IP 分片增多，输出流量增加。未实测 |
+| 在节点上关闭宿主机 veth 的 `rx-udp-gro-forwarding` | 预期不再合并，未实测 | 需要 `CAP_NET_ADMIN`，cloud-probe 没有；要由客户改节点，新建的 veth 又会被 OVN-Kubernetes 打开，并影响 UDP 转发性能 |
+| 作为已知限制告知客户 | 无 | 客户不分析 UDP 流量时可以接受 |
 
 ### 运行时不把 `capabilities.add` 给非 root 进程
 
@@ -592,7 +647,7 @@ Docker 的设计是"非 root 进程的能力由文件能力提供"，`--cap-add`
 
 **对客户的预案：**
 
-1. 在 OpenShift 上部署后先看 cpdaemon 的 `CapPrm`（`grep Cap /proc/$(pidof cpdaemon)/status`）。若为 `0000000000002000`，说明 CRI-O 给了 permitted，客户现有 SCC 原样可用。
+1. 在 OpenShift 上部署后先看 cpdaemon 的 `CapPrm`（`grep Cap /proc/<cpdaemon 的 PID>/status`）。若为 `0000000000002000`，说明 CRI-O 给了 permitted，客户现有 SCC 原样可用。OCP 4.20 实测即为此值，下面第 2 条只在客户版本表现不同时才需要。
 2. 若为 0，向客户申请把 SCC 的 `allowPrivilegeEscalation` 改为 `true`，其余（`MustRunAsNonRoot`、`allowedCapabilities: [NET_RAW]`、只读根文件系统、无 hostPath）不变。理由：进程仍是非 root；bounding 仍只有 `NET_RAW`，拿不到其它能力；镜像中只有 cpdaemon 一个文件带文件能力（`cap_net_raw+p`），它只能拿到这一个能力。
 3. Docker 运行时的集群直接在清单中设 `allowPrivilegeEscalation: true`。
 
@@ -629,7 +684,8 @@ OCI runtime exec failed: exec: "cat": executable file not found in $PATH
 6. cpbuild：基础镜像 cpbase 加装 `libcap2-bin`（1.0.4）；应用镜像在 `ADD` 之后执行 `setcap cap_net_raw+p`，用 `getcap` 校验，检查文件对非 root 可读；镜像不设 `USER`，以免影响以 root 运行的现有部署。打包用的 tar 不带 xattr，所以文件能力只能在镜像构建时设置；
 7. 新增 `cpbuild/jenkins/deploy/k8s/cloud-probe-daemonset-host-veth.yaml`，按"Kubernetes 部署"一节编写，固定 `host_veth`；现有清单不动；
 8. 在 172.16.202.x 集群以目标 `securityContext` 部署，完成现有集群可覆盖的验证，并跑完"测试和验收"中的验证矩阵；
-9. 在 OpenShift 环境完成"尚未验证的项"中的 OpenShift 部分，之后才能对客户承诺。
+9. 在 OpenShift 环境完成端到端验证（2026-12-16 在 OCP 4.20 完成，见"OpenShift 端到端验证"）；
+10. 决定 UDP 合并和截断的处理方式，见"OVN-Kubernetes 上 UDP 报文被合并和截断"。
 
 ## 测试和验收
 
@@ -646,6 +702,7 @@ OCI runtime exec failed: exec: "cat": executable file not found in $PATH
 | 业务容器重启 / CrashLoopBackOff | veth 仍在期间任务保留，抓包不中断 |
 | Pod 删除重建 | 旧任务移除，新 veth 被解析并恢复抓包 |
 | veth 同名重建 | 任务指纹变化，任务重建 |
+| UDP 连续小包（DNS A + AAAA、突发报文） | 每个报文单独成包，不截断。OVN-Kubernetes 上目前不满足 |
 | `req_pattern = auto` | Pod 发出为 OUTGOING，发给 Pod 为 INCOMING |
 | 策略含 `nic.eth0` | 下发的任务中已替换为 Pod IP |
 
@@ -740,6 +797,40 @@ pid 10618 -> nsid 1
 | 业务容器重启 | CPM 版本 +2，新 ID 解析到同一 veth，cpworker `existing task-0` 复用，抓包不中断 | CPM 更新前旧 ID 无进程，日志 `kept, host veth still present`；更新后新 ID 同一 veth，两个任务复用 |
 | Pod 删除重建 | 新 Pod 解析到新 veth 并新建任务；旧 veth 消失后的下一轮对账移除旧任务；新 Pod 的 GRE 方向正确 | 未做 |
 
+### OpenShift 端到端验证
+
+2026-12-16，OCP 4.20.44（k8s 1.33.13），CRI-O 1.33.13，OVN-Kubernetes，内核 5.14.0-570.152.1.el9_6，cgroup v2，节点 SELinux Enforcing，3 个节点（10.40.2.23 至 25）。CPM 2.3.0.1-uob（172.16.202.30），策略 GRE 输出、`bpf = host nic.eth0`、`reqPatternType = AUTO`、`cpuLimit = 50`。
+
+镜像不是 Jenkins 正式产物：以 `snapshot-20261207145254-fab0fa21` 为底，替换为本地从 `1d61b81b` 编译的 cpdaemon 并重新 `setcap`。两个提交之间 cpworker 没有改动。清单用 `cloud-probe-daemonset-host-veth.yaml`，只改了镜像、CPM 地址、平台 ID 和 ServiceAccount，`securityContext` 未动。
+
+SCC 按客户节选逐条设置，节选没有给出的字段取较严的值：`volumes: [emptyDir]`、`seLinuxContext`、`fsGroup`、`supplementalGroups` 均为 `MustRunAs`，`requiredDropCapabilities: [ALL]`，`allowHostPorts: false`，`allowHostIPC: false`。
+
+| 场景 | 结果 |
+| --- | --- |
+| SCC 准入 | 三个节点的 Pod 都以该 SCC 准入并启动、注册 CPM |
+| 进程能力 | cpdaemon `CapPrm=NET_RAW, CapEff=0`；cpworker `CapEff=CapAmb=NET_RAW`；两者 bounding 只有 `NET_RAW`、`NoNewPrivs=1`、seccomp 2；根文件系统只读 |
+| SELinux | cpdaemon 和 cpworker 为 `spc_t`，能读 `container_t` 业务进程的 `/proc/<pid>/cgroup` 和 `net/` |
+| cgroup 布局 | 路径形如 `0::/../../../kubepods-besteffort.slice/.../crio-<id>.scope`；conmon 在同一 Pod slice 下的 `crio-conmon-<id>.scope`，PID 比容器进程小，未被误选；节点上没有 pause 进程 |
+| 解析 | 宿主机 veth 名为 15 位十六进制，如 `ebb27158ce6accc`；Pod 地址与 kubectl 一致；任务 `netns=''` |
+| 多网卡 Pod（Multus，bridge 插件的 `net1`） | 解析到 `vethf4203c42`（ifindex 32），与 Pod 内 `net1@if32` 一致，双向抓到 |
+| hostNetwork Pod | 报 `no host veth`，不生成任务，其它任务不受影响 |
+| cgroup 只读 | 告警后 worker 继续运行 |
+| 业务容器重启 | CPM 更新前日志 `kept, host veth still present`，更新后新 ID 解析到同一 veth，任务复用，抓包不中断 |
+| Pod 删除重建 | 约 25 秒后新 Pod 的任务建立，旧任务移除，方向正确 |
+
+流量路径，均为双向抓到且方向标记正确：
+
+| 路径 | 宿主机 veth 上看到的地址 |
+| --- | --- |
+| 同节点 Pod 到 Pod IP；跨节点 Pod 到 Pod IP | 两端的 Pod IP |
+| Pod 到 ClusterIP（同节点、跨节点） | 客户端一侧为 ClusterIP，服务端一侧为后端 Pod IP，NAT 在两个 veth 之间完成 |
+| 集群外到 NodePort（经 Pod 所在节点、经其它节点） | 客户端地址为 OVN 的 100.64.0.x，不是真实来源地址。本次 Service 是默认的 `externalTrafficPolicy: Cluster` |
+| Pod 访问集群外 | Pod IP 和外部地址，SNAT 之前 |
+
+抓包完整性：两轮 20 MB 的跨节点 TCP 传输中，cpworker 的抓包数与 Pod `eth0` 的收发包数之和逐包相等（2233 / 2233，3042 / 3042），`drop_packets` 和 `ifdrop_packets` 均为 0。这里只说明帧没有漏抓；超过 snaplen 的帧内容被截断，见"风险"。GRE 接收端比 cpworker 的转发数少 15 个和 6 个，丢在发出之后，没有进一步定位。
+
+UDP 报文被合并和截断，见"风险"。
+
 ### 其它验证
 
 | 验证内容 | 环境 | 结果 |
@@ -757,20 +848,16 @@ pid 10618 -> nsid 1
 
 ### 尚未验证的项
 
-现有测试集群（10.1.1.x 的 Docker + flannel，172.16.202.x 的 containerd / Docker + flannel）都是原生 Kubernetes，SELinux 不是 enforcing，没有 SCC。下列各项在这些集群上无法验证，必须在 OpenShift（单节点即可）上完成：
+OpenShift 上：
 
-- 自定义 SCC 的准入，包括 emptyDir 是否被 `volumes` 列表放行；
-- CRI-O 是否把 `capabilities.add` 写进非 root 进程的 permitted 集，即 `allowPrivilegeEscalation: false` 下 cpdaemon 的 `CapPrm` 是否含 `NET_RAW`。Docker 不写，见"非 root 下的能力传递"；
-- CRI-O 上 conmon 的实际 cgroup 位置和 netns，没有 pause 进程时的行为；
-- cgroup v2 私有 cgroup namespace 下的路径形式；
-- SELinux enforcing 下 hostPID Pod 的实际标签和 `/proc` 可读性；
-- OVN-Kubernetes 下宿主机 veth 作为 OVS 端口时两个方向是否都能抓到。
+- 客户实际使用的 OCP 版本和完整的 SCC（本次只有节选）；
+- NetworkPolicy 生效时的抓包；
+- OVN-Kubernetes 硬件卸载和 DPU 模式（按原理不支持）；
+- 高流量和长时间运行；
+- UDP 合并的几种处理方式，以及收方向大帧的截断。
 
-上述各项目前的依据是 CRI-O、machine-config-operator、OVN-Kubernetes 的源码和文档。
+其它集群上：
 
-可以在现有集群上验证、但尚未做的：
-
-- 在带目标 `securityContext` 的容器内端到端运行，而不是宿主机上的普通用户或模拟；
 - Docker 和 containerd 的 cgroupfs driver 路径格式；
 - 大节点上单轮对账的耗时；
 - `/32` 地址的 CNI（Calico、Cilium、AWS VPC CNI）：地址归属目前只有按 Calico 典型布局写的单元测试，没有在这些集群上实测。
@@ -796,4 +883,6 @@ pid 10618 -> nsid 1
   → cpworker 在 hostNetwork 中用 libpcap 抓 veth
 ```
 
-该路径不依赖 runtime socket、`CAP_SYS_ADMIN`、hostPath 或目标容器内的任何可执行文件，解析部分已在 CentOS 7 内核上验证。DaemonSet 的权限从 `privileged` 降到非 root 的 `hostPID` 加 `CAP_NET_RAW`，逐项符合客户的 SCC。cpworker 与 CPM 协议均不改动，改动集中在 cpdaemon、镜像和 DaemonSet 清单。OpenShift 上的行为目前来自源码推导，需要在 OpenShift 环境实测后才能对客户承诺。
+该路径不依赖 runtime socket、`CAP_SYS_ADMIN`、hostPath 或目标容器内的任何可执行文件，已在 CentOS 7（containerd、Docker）和 OCP 4.20（CRI-O）上端到端验证。DaemonSet 的权限从 `privileged` 降到非 root 的 `hostPID` 加 `CAP_NET_RAW`，逐项符合客户的 SCC。cpworker 与 CPM 协议均不改动，改动集中在 cpdaemon、镜像和 DaemonSet 清单。
+
+对客户承诺之前还有一项待定：OVN-Kubernetes 上 Pod 发出的 UDP 报文会被合并、过大时被截断。客户需要分析 DNS 等 UDP 流量时，必须先解决这个问题。TCP 不受合并影响，但超过默认 snaplen（2048 字节）的大帧也会被截断，需要完整载荷时要调大 snaplen。
