@@ -81,8 +81,8 @@ func TestFuse_BeforeStart(t *testing.T) {
 	}{
 		{"equal_passes", 256, 100, 100*2 + 256, true},
 		{"one_mb_less_trips", 256, 100, 100*2 + 256 - 1, false},
-		{"no_reserve_equal_passes", 0, 100, 100 * 2, true},
-		{"no_reserve_one_mb_less_trips", 0, 100, 100*2 - 1, false},
+		{"smaller_reserve_equal_passes", 64, 100, 100*2 + 64, true},
+		{"smaller_reserve_one_mb_less_trips", 64, 100, 100*2 + 64 - 1, false},
 		{"only_the_new_ring_counts", 256, 10, 10*2 + 256, true},
 		{"only_the_new_ring_counts_trips", 256, 10, 10*2 + 256 - 1, false},
 	} {
@@ -153,17 +153,6 @@ func TestFuse_OnCheck(t *testing.T) {
 		assert.Equal(t, Check{HitsBefore: 2, Hits: 0}, f.OnCheck(ok))
 		f.OnCheck(low)
 		assert.False(t, f.OnCheck(low).Tripped)
-		assert.Equal(t, Armed, f.State())
-	})
-	// No reserve lets memory run out: MemAvailable is never below 0, so even an empty reading does not hit.
-	t.Run("zero_reserve_never_hits", func(t *testing.T) {
-		cfg := testCfg
-		cfg.MinAvailableMb = 0
-		f := New(cfg)
-		f.OnStrategy(true, false)
-		for range 5 {
-			assert.Equal(t, Check{}, f.OnCheck(Reading{}))
-		}
 		assert.Equal(t, Armed, f.State())
 	})
 	t.Run("only_when_armed", func(t *testing.T) {
@@ -255,9 +244,9 @@ func TestFuse_Report(t *testing.T) {
 
 func TestConfig_Validate(t *testing.T) {
 	assert.NoError(t, testCfg.Validate())
-	zeroMin := testCfg
-	zeroMin.MinAvailableMb = 0
-	assert.NoError(t, zeroMin.Validate())
+	smallestMin := testCfg
+	smallestMin.MinAvailableMb = 1
+	assert.NoError(t, smallestMin.Validate())
 
 	noInterval := testCfg
 	noInterval.CheckInterval = 0
@@ -265,4 +254,7 @@ func TestConfig_Validate(t *testing.T) {
 	noThreshold := testCfg
 	noThreshold.FailThreshold = 0
 	assert.ErrorContains(t, noThreshold.Validate(), "fail_threshold")
+	noReserve := testCfg
+	noReserve.MinAvailableMb = 0
+	assert.ErrorContains(t, noReserve.Validate(), "min_available_mb")
 }
