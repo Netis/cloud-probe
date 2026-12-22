@@ -14,6 +14,7 @@ var VKey = struct {
 		Http struct {
 			Address string `json:"address"`
 			Port    string `json:"port"`
+			Pprof   string `json:"pprof"`
 		} `json:"http"`
 	} `json:"listen"`
 	Log struct {
@@ -114,7 +115,9 @@ var VKey = struct {
 }{}
 
 func SetDefaults(vp *viper.Viper) {
+	vp.SetDefault(VKey.Listen.Http.Address, "127.0.0.1")
 	vp.SetDefault(VKey.Listen.Http.Port, 9022)
+	vp.SetDefault(VKey.Listen.Http.Pprof, false)
 
 	vp.SetDefault(VKey.Log.Level, "info")
 	vp.SetDefault(VKey.Log.Output.Type, "stderr")

@@ -36,11 +36,11 @@ func (sg Singleton) Mux() *chi.Mux {
 
 func GetMux(ins *Instance) (*chi.Mux, error) {
 	return Build2(ins.Sg, func() (*chi.Mux, error) {
-		return NewMux()
+		return NewMux(ins.Vp.GetBool(VKey.Listen.Http.Pprof))
 	})
 }
 
-func NewMux() (*chi.Mux, error) {
+func NewMux(enablePprof bool) (*chi.Mux, error) {
 	lg := slog.Default().With(slogx.LoggerName("http"))
 	r := chi.NewRouter()
 	r.Use(
@@ -54,8 +54,11 @@ func NewMux() (*chi.Mux, error) {
 		}
 	})
 
-	r.Mount("/debug/pprof/", http.HandlerFunc(pprof.Index))
-	r.HandleFunc("/debug/pprof/trace", pprof.Trace)
+	// pprof has no authentication, so it is served only when asked for.
+	if enablePprof {
+		r.Mount("/debug/pprof/", http.HandlerFunc(pprof.Index))
+		r.HandleFunc("/debug/pprof/trace", pprof.Trace)
+	}
 
 	return r, nil
 }

@@ -1,7 +1,9 @@
 {
     "listen": {
         "http": {
-            "port": 9022
+            "address": "127.0.0.1",
+            "port": 9022,
+            "pprof": false
         }
     },
     "log": {
