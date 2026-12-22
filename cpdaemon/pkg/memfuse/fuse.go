@@ -13,8 +13,8 @@ type Config struct {
 	// FailThreshold is the number of consecutive runtime check hits that trips the fuse.
 	FailThreshold int
 	// MinAvailableMb is the reserve left to the host while the worker runs: the runtime threshold, and what the
-	// startup check adds to the nic buffer. 0 means no reserve: memory may run out, and the runtime check never hits
-	// since MemAvailable cannot drop below 0.
+	// startup check adds to the nic buffer. Must be > 0: MemAvailable cannot drop below 0, so with 0 the runtime check
+	// would never hit.
 	MinAvailableMb uint64
 }
 
@@ -24,6 +24,9 @@ func (c Config) Validate() error {
 	}
 	if c.FailThreshold < 1 {
 		return errors.New("mem_fuse.fail_threshold must be >= 1")
+	}
+	if c.MinAvailableMb == 0 {
+		return errors.New("mem_fuse.min_available_mb must be > 0")
 	}
 	return nil
 }
